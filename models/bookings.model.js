@@ -238,6 +238,38 @@ const BookingSchema = new mongoose.Schema(
     fleetPaidAmount: {
       type: Number,
     },
+
+    // Fleet assignment algorithm
+    // The fleet currently holding the exclusive acceptance window.
+    assignedFleet: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Fleet",
+      default: null,
+    },
+    // When the exclusive window expires. After this, the booking escalates to the next fleet.
+    assignedFleetExpiry: {
+      type: Date,
+      default: null,
+    },
+    // Ordered list of fleet IDs to try, built once at booking creation by the scoring algorithm.
+    fleetAssignmentQueue: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Fleet",
+      },
+    ],
+    // Audit log of every fleet that was assigned, timed out, declined, or accepted.
+    fleetAssignmentHistory: [
+      {
+        fleet: { type: mongoose.Schema.Types.ObjectId, ref: "Fleet" },
+        assignedAt: { type: Date, default: Date.now },
+        expiredAt: { type: Date },
+        reason: {
+          type: String,
+          enum: ["timeout", "declined", "accepted"],
+        },
+      },
+    ],
   },
   { timestamps: true }
 );
@@ -249,6 +281,7 @@ BookingSchema.index({ status: 1 });
 BookingSchema.index({ "payment.status": 1 });
 BookingSchema.index({ createdAt: -1 });
 BookingSchema.index({ fleetPaidToDriver: 1 });
+BookingSchema.index({ assignedFleet: 1, assignedFleetExpiry: 1 });
 // TTL index: once expiresAt is in the past, MongoDB will delete the document.
 // Note: TTL cleanup is not instant; Mongo's TTL monitor runs periodically.
 BookingSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
@@ -289,7 +322,10 @@ BookingSchema.methods.canBeCancelled = function () {
 
 // Method to check if payment can be processed
 BookingSchema.methods.canProcessPayment = function () {
-  return this.status === "completed" && this.payment.status === "pending";
+  return (
+    ["completed", "complete"].includes(this.status) &&
+    ["pending", "processing"].includes(this.payment?.status)
+  );
 };
 
 // Pre-save hook to calculate fees

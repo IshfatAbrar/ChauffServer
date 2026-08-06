@@ -234,6 +234,33 @@ const capturePayment = async (req, res) => {
       });
     }
 
+    const rideStatus = booking.status;
+    const paymentStatus = booking.payment?.status;
+    const capturableRideStatuses = ["accepted", "in_progress", "completed", "complete"];
+    if (!capturableRideStatuses.includes(rideStatus)) {
+      return res.status(409).send({
+        success: false,
+        message: `Cannot capture payment for booking in status: ${rideStatus}`,
+      });
+    }
+
+    if (paymentStatus === "completed") {
+      return res.status(409).send({
+        success: false,
+        message: "Payment has already been captured for this booking",
+      });
+    }
+
+    if (
+      paymentStatus &&
+      !["pending", "processing"].includes(paymentStatus)
+    ) {
+      return res.status(409).send({
+        success: false,
+        message: `Cannot capture payment while payment status is: ${paymentStatus}`,
+      });
+    }
+
     console.log("Booking found:", booking._id);
     console.log("Driver ID:", booking.chauffeur?._id);
     console.log("Fleet ID:", booking.chauffeur?.fleet?._id);
@@ -522,6 +549,7 @@ const capturePayment = async (req, res) => {
       booking.price = totalCalculatedAmount;
       
       booking.payment = {
+        ...(booking.payment?.toObject?.() || booking.payment || {}),
         paymentIntentId: paymentIntentId,
         penaltyPaymentIntentId: penaltyPaymentIntent?.id || null,
         transferId: transfer?.id || null,
@@ -546,7 +574,10 @@ const capturePayment = async (req, res) => {
           penaltyChargedSeparately: penaltyChargeSuccess,
         },
       };
-      booking.status = "completed"; // Booking is complete even if transfer is pending
+      const wasAlreadyCompleted = ["completed", "complete"].includes(booking.status);
+      if (!wasAlreadyCompleted) {
+        booking.status = "completed";
+      }
       let reason = "Payment captured";
       if (penaltyChargeSuccess) {
         reason += ` and penalties charged separately ($${penaltyAmount})`;
@@ -558,7 +589,7 @@ const capturePayment = async (req, res) => {
       }
       
       booking.statusHistory.push({
-        status: "completed",
+        status: wasAlreadyCompleted ? booking.status : "completed",
         timestamp: new Date(),
         updatedBy: "system",
         reason: reason,

@@ -1,14 +1,34 @@
 const Booking = require("../models/bookings.model");
+const Driver = require("../models/drivers.model");
+const { calculateRidePrice } = require("../utils/pricing.utils");
 
 const bookingController = async (req, res) => {
   try {
-    const { longitude, latitude } = req.body;
+    const { longitude, latitude, driverID } = req.body;
 
-    // Get current time for time remaining calculation
-    const currentTime = new Date();
+    if (!driverID) {
+      return res.status(400).send({ success: false, message: "driverID is required" });
+    }
 
-    // Use aggregation pipeline to get distance-sorted results
-    // We'll process date parsing in JavaScript since MongoDB can't parse the Date.toString() format
+    // Resolve this driver's fleet to apply the assignment window filter
+    const driver = await Driver.findById(driverID).select("fleet").lean();
+    const fleetId = driver?.fleet || null;
+
+    const now = new Date();
+
+    // Visibility filter:
+    // - booking is in this fleet's active exclusive window, OR
+    // - booking has no assigned fleet / window has expired (open to all)
+    const assignmentFilter = fleetId
+      ? {
+          $or: [
+            { assignedFleet: fleetId, assignedFleetExpiry: { $gt: now } },
+            { assignedFleet: null },
+            { assignedFleet: { $exists: false } },
+          ],
+        }
+      : { $or: [{ assignedFleet: null }, { assignedFleet: { $exists: false } }] };
+
     const bookingsRaw = await Booking.aggregate([
       {
         $geoNear: {
@@ -16,68 +36,66 @@ const bookingController = async (req, res) => {
             type: "Point",
             coordinates: [longitude, latitude],
           },
-          distanceField: "distanceFromUser", // Distance from user location to pickup point (in meters)
+          distanceField: "distanceFromUser",
           spherical: true,
           query: {
             status: "requested",
+            ...assignmentFilter,
           },
         },
       },
     ]);
 
-    // Process bookings in JavaScript to handle date parsing
+    const currentTime = new Date();
+
     const bookingsWithTimeRemaining = bookingsRaw
       .map((booking) => {
         try {
-          // Parse the time string (handles JavaScript Date.toString() format)
           const bookingTime = new Date(booking.time);
-          
-          // Check if date is valid
+
           if (isNaN(bookingTime.getTime())) {
-            return null; // Invalid date, skip this booking
+            return null;
           }
 
-          // Calculate time remaining in milliseconds
           const timeRemaining = bookingTime.getTime() - currentTime.getTime();
 
-          // Only include future bookings
           if (timeRemaining <= 0) {
-            return null; // Past booking, skip
+            return null;
           }
+
+          // Flag whether this booking is in this fleet's exclusive window
+          const isExclusive =
+            fleetId &&
+            booking.assignedFleet?.toString() === fleetId.toString() &&
+            booking.assignedFleetExpiry &&
+            new Date(booking.assignedFleetExpiry) > now;
 
           return {
             ...booking,
-            timeRemaining, // in milliseconds
+            timeRemaining,
+            isExclusive: !!isExclusive,
+            windowExpiresAt: isExclusive ? booking.assignedFleetExpiry : null,
           };
         } catch (error) {
           console.error("Error parsing booking time:", error);
-          return null; // Skip this booking if date parsing fails
+          return null;
         }
       })
-      .filter((booking) => booking !== null); // Remove null entries
+      .filter((booking) => booking !== null);
 
-    // Calculate normalized scores and sort
     const bookings = bookingsWithTimeRemaining
       .map((booking) => {
-        // Normalize distance (assuming max reasonable distance is 50km = 50000m)
         const normalizedDistance = Math.min(booking.distanceFromUser / 50000, 1.0);
-
-        // Normalize time remaining (in hours)
         const timeRemainingHours = Math.min(booking.timeRemaining / (1000 * 60 * 60), 24);
+        // Exclusive rides float to the top of the list
+        const exclusiveBonus = booking.isExclusive ? -999 : 0;
+        const combinedScore = normalizedDistance * 0.4 + timeRemainingHours * 0.6 + exclusiveBonus;
 
-        // Combined score: weight distance 40% and time 60%
-        const combinedScore = normalizedDistance * 0.4 + timeRemainingHours * 0.6;
-
-        return {
-          ...booking,
-          combinedScore,
-        };
+        return { ...booking, combinedScore };
       })
-      .sort((a, b) => a.combinedScore - b.combinedScore) // Sort by combined score (ascending)
-      .map(({ timeRemaining, combinedScore, ...booking }) => {
-        // Remove calculation fields, keep distanceFromUser
-        return booking;
-      });
+      .sort((a, b) => a.combinedScore - b.combinedScore)
+      .map(({ timeRemaining, combinedScore, assignedFleet, assignedFleetExpiry, assignedFleetQueue, ...booking }) => booking);
+    // assignedFleet / assignedFleetExpiry are internal; isExclusive + windowExpiresAt are kept for the app UI
 
     res.status(200).send({
       success: true,
@@ -102,20 +120,67 @@ const acceptBookingController = async (req, res) => {
   try {
     const { driverID, bookingID } = req.body;
 
-    const result = await Booking.findOneAndUpdate(
-      {
-        _id: bookingID,
-        status: "requested",
-      },
-      { $set: { chauffeur: driverID, status: "accepted" } }
-    );
-    if (!result) {
-      // If result is null (no document found to update)
-      return res.status(500).send({
+    if (!driverID || !bookingID) {
+      return res.status(400).send({ success: false, message: "driverID and bookingID are required" });
+    }
+
+    // Resolve this driver's fleet
+    const driver = await Driver.findById(driverID).select("fleet").lean();
+    if (!driver) {
+      return res.status(404).send({ success: false, message: "Driver not found" });
+    }
+    const fleetId = driver.fleet;
+
+    const booking = await Booking.findById(bookingID);
+    if (!booking) {
+      return res.status(404).send({ success: false, message: "Booking not found" });
+    }
+
+    if (booking.status !== "requested") {
+      return res.status(409).send({ success: false, message: "Could not accept ride — no longer available" });
+    }
+
+    // Enforce fleet assignment window
+    const now = new Date();
+    const hasActiveWindow =
+      booking.assignedFleet &&
+      fleetId &&
+      booking.assignedFleet.toString() === fleetId.toString() &&
+      booking.assignedFleetExpiry &&
+      booking.assignedFleetExpiry > now;
+
+    const isOpenToAll =
+      !booking.assignedFleet ||
+      !booking.assignedFleetExpiry ||
+      booking.assignedFleetExpiry <= now;
+
+    if (!hasActiveWindow && !isOpenToAll) {
+      return res.status(403).send({
         success: false,
-        message: "Could not accept ride",
+        message: "This ride is currently reserved for another fleet. Please wait for it to become available.",
       });
     }
+
+    // Record acceptance in the audit history
+    booking.fleetAssignmentHistory.push({
+      fleet: fleetId,
+      assignedAt: booking.assignedFleetExpiry
+        ? new Date(booking.assignedFleetExpiry.getTime() - 8 * 60 * 1000)
+        : new Date(),
+      expiredAt: now,
+      reason: "accepted",
+    });
+
+    // Clear the exclusive window — no longer needed once accepted
+    booking.assignedFleet = null;
+    booking.assignedFleetExpiry = null;
+
+    booking.chauffeur = driverID;
+    booking.status = "accepted";
+    booking.statusHistory.push({ status: "requested", timestamp: now, updatedBy: "driver" });
+
+    const result = await booking.save();
+
     res.status(200).send({
       success: true,
       message: "Accepted Successfully",
@@ -175,29 +240,66 @@ const completeBookingController = async (req, res) => {
   try {
     const { driverID, bookingID } = req.body;
 
-    const result = await Booking.findOneAndUpdate(
-      {
-        _id: bookingID,
-        chauffeur: driverID,
-        status: "accepted",
-      },
-      {
-        $set: { status: "completed" }, // Update the status field (must match model enum)
-      },
-      { new: true, runValidators: true } // Return the updated document + validate enum
-    );
+    const booking = await Booking.findOne({
+      _id: bookingID,
+      chauffeur: driverID,
+      status: { $in: ["accepted", "in_progress"] },
+    });
 
-    if (!result) {
-      // If result is null (no document found to update)
-      return res.status(500).send({
+    if (!booking) {
+      return res.status(409).send({
         success: false,
         message: "Could not end ride",
       });
     }
 
+    const now = new Date();
+    const update = {
+      status: "completed",
+      completedAt: booking.completedAt || now,
+      expiresAt: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+    };
+
+    try {
+      const priceBreakdown = calculateRidePrice(booking);
+      if (priceBreakdown?.totalPrice != null) {
+        update.price = priceBreakdown.totalPrice;
+        update["payment.priceBreakdown"] = {
+          baseFare: priceBreakdown.baseFare,
+          timeCharge: priceBreakdown.timeCharge,
+          distanceCharge: priceBreakdown.distanceCharge,
+          tollCharge: priceBreakdown.tollCharge,
+          penaltyCharge: priceBreakdown.penaltyCharge,
+          minutes: priceBreakdown.minutes,
+          miles: priceBreakdown.miles,
+          carType: priceBreakdown.carType,
+          penalties: priceBreakdown.penalties || null,
+        };
+      }
+    } catch (pricingError) {
+      console.warn("Could not calculate final fare on complete:", pricingError);
+    }
+
+    const paymentIntentId = booking.payment?.paymentIntentId;
+    const paymentStatus = booking.payment?.status;
+    if (
+      paymentIntentId &&
+      paymentStatus !== "completed" &&
+      paymentStatus !== "refunded"
+    ) {
+      update["payment.status"] = "processing";
+    }
+
+    const result = await Booking.findOneAndUpdate(
+      { _id: bookingID },
+      { $set: update },
+      { new: true, runValidators: true }
+    );
+
     res.status(200).send({
       success: true,
       message: "Ride completed successfully",
+      paymentPending: Boolean(paymentIntentId && paymentStatus !== "completed"),
       result,
     });
   } catch (error) {

@@ -21,7 +21,7 @@ router.post("/get-bank-details", requireSignIn, getDriverBankDetails);
 
 // Payment processing (authorization and capture flow)
 router.post("/create-payment-intent", createPaymentIntent); // Customer app
-router.post("/capture-payment", capturePayment); // Driver app - when ride completes
+router.post("/capture-payment", capturePayment); // Fleet web — after driver completes ride
 router.post("/cancel-payment", cancelPayment); // Cancel ride or refund
 
 // Payment history

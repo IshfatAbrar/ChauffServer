@@ -48,6 +48,19 @@ const fleetSchema = new mongoose.Schema(
         default: "United States",
       },
     },
+
+    // Multi-region support
+    region: {
+      type: String,
+      enum: ["US", "AU"],
+      default: "US",
+    },
+    currency: {
+      type: String,
+      enum: ["USD", "AUD"],
+      default: "USD",
+    },
+
     website: {
       type: String,
       trim: true,
@@ -90,6 +103,22 @@ const fleetSchema = new mongoose.Schema(
     },
     // For internal tagging / segmentation later
     tags: [String],
+
+    // Booking policy settings
+    bookingSettings: {
+      // When true → drivers can self-accept rides via the mobile app.
+      // When false → only fleet managers can assign bookings through the dashboard.
+      driversCanAccept: {
+        type: Boolean,
+        default: true,
+      },
+      // When true → drivers can cancel / release an accepted booking from the app.
+      // When false → only fleet managers can release bookings via the dashboard.
+      driversCanCancel: {
+        type: Boolean,
+        default: true,
+      },
+    },
 
     // Driver Payment Settings
     driverPaymentSettings: {

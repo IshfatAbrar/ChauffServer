@@ -286,7 +286,7 @@ const getFleetDetails = async (req, res) => {
     }
 
     const fleet = await Fleet.findById(fleetId).select(
-      "businessName contactName email phone address website stripeAccountVerified isActive status"
+      "businessName contactName email phone address website stripeAccountVerified isActive status bookingSettings"
     );
 
     if (!fleet) {
